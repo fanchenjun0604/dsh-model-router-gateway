@@ -251,6 +251,12 @@ window.__ModuleLoader__.load({
         maxRetryPerModel: 1,
         failureCooldownMs: 60000,
       });
+      const [debugLog, setDebugLog] = useState(false);
+      const [debugLogPath, setDebugLogPath] = useState('');
+      const [debugOpen, setDebugOpen] = useState(false);
+      const [debugEntries, setDebugEntries] = useState([]);
+      const [debugLoading, setDebugLoading] = useState(false);
+      const [debugMsg, setDebugMsg] = useState('');
       const [open, setOpen] = useState(view === 'page');
       const [saving, setSaving] = useState(false);
       const [update, setUpdate] = useState(null);
@@ -299,6 +305,8 @@ window.__ModuleLoader__.load({
             maxRetryPerModel: typeof st.maxRetryPerModel === 'number' ? st.maxRetryPerModel : 1,
             failureCooldownMs: typeof st.failureCooldownMs === 'number' ? st.failureCooldownMs : 60000,
           });
+          setDebugLog(data.debugLog === true);
+          setDebugLogPath(typeof data.debugLogPath === 'string' ? data.debugLogPath : '');
           const vis = {};
           const raw = data.modelVisibility || {};
           for (const [pid, list] of Object.entries(raw)) {
@@ -868,6 +876,7 @@ window.__ModuleLoader__.load({
         setGatewayMsg('');
         try {
           const body = {
+            debugLog,
             settings: {
               defaultTimeoutMs: Number(settingsDraft.defaultTimeoutMs) || 60000,
               maxRetryPerModel: Number(settingsDraft.maxRetryPerModel) || 0,
@@ -914,6 +923,75 @@ window.__ModuleLoader__.load({
         } finally {
           setSaving(false);
         }
+      }
+
+      // ----- debug log viewer -----
+      async function loadDebugLog() {
+        setDebugLoading(true);
+        setDebugMsg('');
+        try {
+          const data = await fetchJson(BASE + '/admin/debuglog?limit=200', {
+            headers: { authorization: `Bearer ${savedKey}` },
+          });
+          setDebugEntries(Array.isArray(data.entries) ? data.entries : []);
+          setDebugLog(data.enabled === true);
+        } catch (e) {
+          setDebugMsg('读取失败：' + (e && e.message ? e.message : String(e)));
+        } finally {
+          setDebugLoading(false);
+        }
+      }
+
+      async function clearDebugLog() {
+        setDebugLoading(true);
+        try {
+          await fetchJson(BASE + '/admin/debuglog', {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${savedKey}`,
+            },
+            body: JSON.stringify({ clear: true }),
+          });
+          setDebugEntries([]);
+          setDebugMsg('已清空 / cleared');
+          setTimeout(() => setDebugMsg(''), 2000);
+        } catch (e) {
+          setDebugMsg('清空失败：' + (e && e.message ? e.message : String(e)));
+        } finally {
+          setDebugLoading(false);
+        }
+      }
+
+      // One compact line per entry: time + event + the fields that matter.
+      function debugLine(e) {
+        const t = (e.ts || '').slice(11, 23);
+        const ev = e.ev || e.raw || '?';
+        const bits = [];
+        if (e.route) bits.push(e.route);
+        if (e.model) bits.push(e.model);
+        if (e.ev === 'request') {
+          bits.push(`msgs=${e.msgCount} chars=${e.chars} maxTok=${e.maxTokens ?? '-'} tools=${e.tools} stream=${e.stream ? 'y' : 'n'} timeout=${e.timeoutBudgetMs}ms`);
+        } else if (e.ev === 'attempt-fail') {
+          bits.push(`#${e.attempt} ${e.durationMs}ms${e.firstTokenMs != null ? ` 首token=${e.firstTokenMs}ms` : ''}${e.hitTimeout ? ' ⏱超时' : ''}${e.emittedSomething ? ' 已出字' : ''} → ${e.error || ''}`);
+        } else if (e.ev === 'first-token') {
+          bits.push(`${e.firstTokenMs}ms`);
+        } else if (e.ev === 'attempt-ok') {
+          bits.push(`#${e.attempt} ${e.durationMs}ms${e.outChars != null ? ` 出${e.outChars}字` : ''}`);
+        } else if (e.ev === 'skip-cooling') {
+          bits.push(`冷却中 剩${Math.ceil((e.cooldownLeftMs || 0) / 1000)}s`);
+        } else if (e.ev === 'cooldown-set') {
+          bits.push(`冷却 ${Math.ceil((e.cooldownMs || 0) / 1000)}s`);
+        } else if (e.ev === 'route-exhausted') {
+          bits.push((e.errors || []).join(' | ').slice(0, 200));
+        } else if (e.ev === 'request-ok') {
+          bits.push(`${e.durationMs}ms${e.outChars != null ? ` 出${e.outChars}字` : ''}${e.toolCalls ? ` 工具${e.toolCalls}` : ''}${e.buffered ? ' [非流式]' : ''}`);
+        } else if (e.ev === 'request-fail') {
+          bits.push(`${e.durationMs}ms → ${e.error || ''}`);
+        } else if (e.ev === 'client-abort') {
+          bits.push(`客户端中断 ${e.durationMs}ms`);
+        }
+        return `${t} ${ev}${bits.length ? '  ' + bits.join('  ') : ''}`;
       }
 
       if (view === 'summary') {
@@ -1107,6 +1185,58 @@ window.__ModuleLoader__.load({
           ),
           h('div', { style: { ...styles.muted, marginTop: 6 } },
             '模型失败后在冷却期内被路由直接跳过，不再浪费超时等待；0=关闭冷却。'),
+          // ----- debug log toggle + viewer -----
+          masked
+            ? null
+            : h('div', { style: { ...styles.row, marginTop: 12, alignItems: 'center' } },
+                h('label', { style: { ...styles.row, alignItems: 'center', cursor: 'pointer', flex: 1, minWidth: 220 } },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: debugLog,
+                    onChange: (e) => setDebugLog(e.target.checked),
+                    style: { marginRight: 6 },
+                  }),
+                  h('span', { style: { fontSize: 13 } }, '调试日志 / Debug log'),
+                ),
+                h('button', {
+                  type: 'button',
+                  style: styles.btn,
+                  onClick: () => {
+                    const next = !debugOpen;
+                    setDebugOpen(next);
+                    if (next) loadDebugLog();
+                  },
+                }, debugOpen ? '收起日志' : '查看日志'),
+                h('button', {
+                  type: 'button',
+                  style: styles.btn,
+                  onClick: clearDebugLog,
+                  disabled: debugLoading,
+                }, '清空'),
+                debugMsg ? h('span', { style: { fontSize: 12, color: debugMsg.startsWith('失败') ? '#dc2626' : '#059669' } }, debugMsg) : null,
+              ),
+          h('div', { style: { ...styles.muted, marginTop: 4 } },
+            '开启后记录每个请求的调用形状（历史长度/超时预算/工具数）、路由每一环的尝试结果、首 token 延迟、超时与降级原因。改动后需"保存本块"生效。'),
+          debugLog && debugLogPath
+            ? h('div', { style: { ...styles.muted, fontFamily: 'monospace', marginTop: 2, fontSize: 11, wordBreak: 'break-all' } },
+                '完整文件: ' + debugLogPath + '（超 2MB 自动轮转为 .old）')
+            : null,
+          debugOpen
+            ? h('div', {
+                style: {
+                  marginTop: 8, padding: 8, background: '#0b1021', color: '#c9d1d9',
+                  borderRadius: 6, maxHeight: 360, overflowY: 'auto',
+                  fontFamily: 'ui-monospace, monospace', fontSize: 12, lineHeight: '18px',
+                  whiteSpace: 'pre-wrap', wordBreak: 'break-all',
+                },
+              },
+                debugLoading
+                  ? '加载中…'
+                  : debugEntries.length === 0
+                    ? (debugLog ? '暂无记录。发一个请求后再点"查看日志"。' : '日志未开启。勾选上方开关并保存后开始记录。')
+                    : debugEntries.map((e, i) => h('div', { key: i, style: { borderBottom: '1px solid #1c2333', padding: '2px 0' } }, debugLine(e))),
+              )
+            : null,
           masked
             ? null
             : h('div', { style: { ...styles.row, marginTop: 10 } },

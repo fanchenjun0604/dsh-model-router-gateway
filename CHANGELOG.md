@@ -3,6 +3,30 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.2.0 — 2026-12-03
+
+### Added
+
+- **Debug log with a card toggle and viewer**: a checkbox in the settings
+  block ("调试日志 / Debug log") turns on request tracing — no restart needed,
+  persisted in the state file. When enabled every `/v1/chat/completions` call
+  records its shape (message count, total characters, max_tokens, tool count,
+  stream flag, timeout budget) and every route hop records its outcome:
+  success with duration, first-token latency, timeout hits (with the budget
+  that was exceeded), cooldown skips and cooldown set, upstream errors
+  (QUOTA / RATE_LIMIT / SERVER / TRANSPORT verbatim), client aborts, and the
+  final served model. Lines go to a JSONL file next to the state file
+  (`dsh-model-router-gateway-debug.log`, rotated past 2 MB to `.old`) and to
+  an in-memory ring buffer (last 200). The settings block gains a 查看/清空
+  viewer that renders one compact Chinese summary line per entry, so a
+  timeout in an external tool can be attributed to a specific hop — "the
+  writer agent read five setting files, then hop 1 died with QUOTA_EXCEEDED
+  and hop 2 paid a 60 s timeout" is now visible instead of guessed.
+- **`GET /admin/debuglog?limit=N`** returns the buffered entries;
+  **`POST /admin/debuglog {clear:true}`** drops the buffer. Both ride the
+  existing admin trust fence (gateway key + trusted surface).
+- `/config` (trusted view) now reports `debugLog` and the log file path.
+
 ## 1.1.1 — 2026-11-26
 
 ### Fixed

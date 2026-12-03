@@ -79,6 +79,7 @@ export const Config =
         maxRetryPerModel: schemaMod.number().default(1).volatile(),
         failureCooldownMs: schemaMod.number().default(60000).volatile(),
         publicPort: schemaMod.number().default(0).volatile(),
+        debugLog: schemaMod.boolean().default(false).volatile(),
         modelVisibility: schemaMod.dict(schemaMod.array(schemaMod.string())).default({}).volatile(),
         gatewayKeys: schemaMod
           .array(
@@ -443,23 +444,31 @@ async function streamSingleModelUnlocked(ctx, provider, model, opts, signal, emi
   if (!started) throw new Error(`${label}: empty response`);
 }
 
-async function streamRoute(ctx, route, opts, signal, state, emit) {
+async function streamRoute(ctx, route, opts, signal, state, emit, reqMeta) {
   const { timeoutMs, maxRetry, failures } = state;
   const now = Date.now();
   const models = routeOrder(route, route.models, state);
   const errors = [];
+  debugPush(state, { ev: 'route-start', kind: 'stream', route: route.id, models: models.map((m) => `${m.provider}/${m.model}`), client: reqMeta });
   for (const ref of models) {
     if (!ref || !ref.provider || !ref.model) continue;
     const key = `${ref.provider}/${ref.model}`;
     const cooldownUntil = failures.get(key);
     if (cooldownUntil && cooldownUntil > now) {
       errors.push(`${key}: cooling`);
+      debugPush(state, { ev: 'skip-cooling', route: route.id, model: key, cooldownLeftMs: cooldownUntil - now });
       continue;
     }
     if (cooldownUntil) failures.delete(key);
     let started = false;
+    let firstTokenMs = null;
+    const attemptStartedAt = Date.now();
     const track = (ev) => {
       if (ev.kind === 'start') started = true;
+      if (ev.kind === 'start' && firstTokenMs === null) {
+        firstTokenMs = Date.now() - attemptStartedAt;
+        debugPush(state, { ev: 'first-token', route: route.id, model: key, attempt: attempt + 1, firstTokenMs });
+      }
       emit(ev);
     };
     for (let attempt = 0; attempt <= maxRetry; attempt++) {
@@ -470,9 +479,27 @@ async function streamRoute(ctx, route, opts, signal, state, emit) {
       try {
         await streamSingleModel(ctx, ref.provider, ref.model, opts, controller.signal, track);
         failures.delete(key);
+        debugPush(state, { ev: 'attempt-ok', route: route.id, model: key, attempt: attempt + 1, durationMs: Date.now() - attemptStartedAt });
         return { model: ref };
       } catch (error) {
-        if (signal?.aborted) throw error;
+        const dur = Date.now() - attemptStartedAt;
+        const isTimeout = /timeout|abort/i.test(String(error?.message ?? ''));
+        debugPush(state, {
+          ev: 'attempt-fail',
+          route: route.id,
+          model: key,
+          attempt: attempt + 1,
+          durationMs: dur,
+          timeoutBudgetMs: timeoutMs,
+          hitTimeout: isTimeout,
+          firstTokenMs,
+          emittedSomething: started,
+          error: String(error?.message ?? error).slice(0, 300),
+        });
+        if (signal?.aborted) {
+          debugPush(state, { ev: 'client-abort', route: route.id, model: key, durationMs: dur });
+          throw error;
+        }
         if (started) throw error; // partial output: do not switch silently
         errors.push(`${key}: ${error?.message ?? error}`);
       } finally {
@@ -481,8 +508,10 @@ async function streamRoute(ctx, route, opts, signal, state, emit) {
       }
     }
     failures.set(key, now + state.failureCooldownMs);
+    debugPush(state, { ev: 'cooldown-set', route: route.id, model: key, cooldownMs: state.failureCooldownMs });
   }
   if (models.length === 0) throw new Error('route has no models');
+  debugPush(state, { ev: 'route-exhausted', kind: 'stream', route: route.id, errors: errors.map((e) => e.slice(0, 160)) });
   throw new Error(`all models failed: ${errors.join('; ')}`);
 }
 
@@ -558,18 +587,20 @@ function routeOrder(route, models, state) {
   return list.slice(start).concat(list.slice(0, start));
 }
 
-async function callRoute(ctx, route, opts, signal, state) {
+async function callRoute(ctx, route, opts, signal, state, reqMeta) {
   const { timeoutMs, maxRetry, failures } = state;
   const errors = [];
   const skipped = [];
   const now = Date.now();
   const models = routeOrder(route, route.models, state);
+  debugPush(state, { ev: 'route-start', kind: 'buffered', route: route.id, models: models.map((m) => `${m.provider}/${m.model}`), client: reqMeta });
   for (const ref of models) {
     if (!ref || !ref.provider || !ref.model) continue;
     const key = `${ref.provider}/${ref.model}`;
     const cooldownUntil = failures.get(key);
     if (cooldownUntil && cooldownUntil > now) {
       skipped.push(`${key} (cooling ${Math.ceil((cooldownUntil - now) / 1000)}s)`);
+      debugPush(state, { ev: 'skip-cooling', route: route.id, model: key, cooldownLeftMs: cooldownUntil - now });
       continue;
     }
     if (cooldownUntil) failures.delete(key);
@@ -579,15 +610,35 @@ async function callRoute(ctx, route, opts, signal, state) {
       const timer = setTimeout(() => controller.abort(new Error('timeout')), timeoutMs);
       const onAbort = () => controller.abort(signal?.reason);
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      const attemptStartedAt = Date.now();
       try {
         const result = await callSingleModel(ctx, ref.provider, ref.model, opts, controller.signal);
         if (result.text.trim() !== '' || result.toolCalls.length > 0) {
           failures.delete(key); // success clears any history
+          debugPush(state, {
+            ev: 'attempt-ok',
+            route: route.id,
+            model: key,
+            attempt: attempt + 1,
+            durationMs: Date.now() - attemptStartedAt,
+            outChars: result.text.length,
+          });
           return { text: result.text, toolCalls: result.toolCalls, model: ref };
         }
         lastError = new Error('empty response');
+        debugPush(state, { ev: 'attempt-fail', route: route.id, model: key, attempt: attempt + 1, durationMs: Date.now() - attemptStartedAt, error: 'empty response' });
       } catch (error) {
         lastError = error;
+        debugPush(state, {
+          ev: 'attempt-fail',
+          route: route.id,
+          model: key,
+          attempt: attempt + 1,
+          durationMs: Date.now() - attemptStartedAt,
+          timeoutBudgetMs: timeoutMs,
+          hitTimeout: /timeout|abort/i.test(String(error?.message ?? '')),
+          error: String(error?.message ?? error).slice(0, 300),
+        });
         if (signal?.aborted) throw error;
       } finally {
         clearTimeout(timer);
@@ -597,13 +648,16 @@ async function callRoute(ctx, route, opts, signal, state) {
     // Failed end-to-end: park this model so the next request skips it.
     failures.set(key, now + state.failureCooldownMs);
     errors.push(`${key}: ${lastError?.message ?? 'failed'}`);
+    debugPush(state, { ev: 'cooldown-set', route: route.id, model: key, cooldownMs: state.failureCooldownMs });
   }
   if (models.length === 0) throw new Error('route has no models');
   const parts = [...errors];
   if (skipped.length) parts.push(`skipped: ${skipped.join(', ')}`);
   if (errors.length === 0 && skipped.length > 0) {
+    debugPush(state, { ev: 'route-all-cooling', route: route.id, skipped: skipped.map((x) => x.slice(0, 120)) });
     throw new Error(`every model is cooling: ${skipped.join(', ')} — retry later`);
   }
+  debugPush(state, { ev: 'route-exhausted', kind: 'buffered', route: route.id, errors: errors.map((e) => e.slice(0, 160)) });
   throw new Error(`all models in route failed: ${parts.join(' | ')}`);
 }
 
@@ -640,6 +694,7 @@ function writeStateFile(state) {
       gatewayKeys: state.gatewayKeys ?? [],
       modelVisibility: state.modelVisibility ?? {},
       navEnabled: state.navEnabled === true,
+      debugLog: state.debugLog === true,
       routes: [...state.routes.values()],
       settings: {
         defaultTimeoutMs: state.timeoutMs,
@@ -661,6 +716,68 @@ function persistSettings(ctx, state) {
   return writeStateFile(state)
     ? { ok: true }
     : { ok: false, reason: `cannot write ${stateFilePath()}` };
+}
+
+// ---------------------------------------------------------------------------
+// debug log: opt-in ring buffer + JSONL file for diagnosing timeouts/failures
+// ---------------------------------------------------------------------------
+
+const DEBUG_BUFFER_MAX = 200; // lines kept in memory for the card viewer
+const DEBUG_FILE_MAX = 2 * 1024 * 1024; // rotate past 2 MB, keep one .old
+
+function debugLogPath() {
+  return path.join(stateDir(), `${NS}-debug.log`);
+}
+
+function debugPush(state, entry) {
+  try {
+    if (state.debugLog !== true) return;
+    const line = JSON.stringify({ ts: new Date().toISOString(), ...entry });
+    // Ring buffer first: the card viewer reads from memory, cheap and bounded.
+    const buf = state.debugBuffer || (state.debugBuffer = []);
+    buf.push(line);
+    if (buf.length > DEBUG_BUFFER_MAX) buf.splice(0, buf.length - DEBUG_BUFFER_MAX);
+    // JSONL file for offline analysis, rotated to keep the volume bounded.
+    const file = debugLogPath();
+    try {
+      if (fs.existsSync(file) && fs.statSync(file).size > DEBUG_FILE_MAX) {
+        fs.renameSync(file, `${file}.old`);
+      }
+    } catch {
+      /* rotation is best-effort */
+    }
+    fs.appendFileSync(file, line + '\n', 'utf8');
+  } catch {
+    /* logging must never break requests */
+  }
+}
+
+function debugTail(state, limit) {
+  const buf = state.debugBuffer || [];
+  const n = Math.max(1, Math.min(Number(limit) || 50, DEBUG_BUFFER_MAX));
+  return buf.slice(-n).map((l) => {
+    try {
+      return JSON.parse(l);
+    } catch {
+      return { raw: l };
+    }
+  });
+}
+
+/** Character count of the OpenAI messages array (text parts only). */
+function messagesChars(messages) {
+  let n = 0;
+  if (!Array.isArray(messages)) return 0;
+  for (const m of messages) {
+    if (typeof m?.content === 'string') n += m.content.length;
+    else if (Array.isArray(m?.content)) {
+      for (const p of m.content) {
+        if (typeof p === 'string') n += p.length;
+        else if (typeof p?.text === 'string') n += p.text.length;
+      }
+    }
+  }
+  return n;
 }
 
 // ---------------------------------------------------------------------------
@@ -1080,6 +1197,8 @@ function makeHandler(ctx, state) {
         lanIps: lanAddresses(),
         modelVisibility: state.modelVisibility ?? {},
         navEnabled: state.navEnabled === true,
+        debugLog: state.debugLog === true,
+        debugLogPath: debugLogPath(),
         settings: {
           defaultTimeoutMs: state.timeoutMs,
           maxRetryPerModel: state.maxRetry,
@@ -1166,6 +1285,13 @@ function makeHandler(ctx, state) {
       if (typeof body.navEnabled === 'boolean') {
         state.navEnabled = body.navEnabled;
       }
+      if (typeof body.debugLog === 'boolean') {
+        const was = state.debugLog === true;
+        state.debugLog = body.debugLog;
+        if (state.debugLog && !was) {
+          debugPush(state, { ev: 'debug-log-enabled' });
+        }
+      }
       const s = body.settings;
       if (s && typeof s === 'object') {
         if (typeof s.defaultTimeoutMs === 'number' && s.defaultTimeoutMs >= 1000) {
@@ -1187,6 +1313,7 @@ function makeHandler(ctx, state) {
         ...(persist.reason ? { persistReason: persist.reason } : {}),
         modelVisibility: state.modelVisibility,
         navEnabled: state.navEnabled === true,
+        debugLog: state.debugLog === true,
         settings: {
           defaultTimeoutMs: state.timeoutMs,
           maxRetryPerModel: state.maxRetry,
@@ -1197,6 +1324,35 @@ function makeHandler(ctx, state) {
     }
 
   // ----- admin update: check / start / status -----
+    // ----- debug log: view the in-memory ring buffer / clear it -----
+    // GET  /admin/debuglog?limit=N  → last N entries (oldest first)
+    // POST /admin/debuglog {clear:true} → drop the buffer (the file keeps
+    // growing independently; rotation handles its size).
+    if (pathname === PRIMARY + '/admin/debuglog' && (req.method === 'GET' || req.method === 'POST')) {
+      if (req.method === 'POST') {
+        let body = {};
+        try {
+          body = await readJson(req);
+        } catch {
+          /* empty body is fine */
+        }
+        if (body.clear === true) {
+          state.debugBuffer = [];
+          debugPush(state, { ev: 'debug-log-cleared' });
+        }
+        json(res, 200, { ok: true, enabled: state.debugLog === true, count: state.debugBuffer.length });
+        return;
+      }
+      json(res, 200, {
+        ok: true,
+        enabled: state.debugLog === true,
+        file: debugLogPath(),
+        total: state.debugBuffer.length,
+        entries: debugTail(state, url.searchParams.get('limit')),
+      });
+      return;
+    }
+
     if (pathname === PRIMARY + '/admin/update/check' && (req.method === 'POST' || req.method === 'GET')) {
       const view = await refreshLatest(state);
       json(res, 200, { ok: true, update: view });
@@ -1302,6 +1458,20 @@ function makeHandler(ctx, state) {
         openAiError(res, 400, 'messages is required', 'bad_request_error');
         return;
       }
+
+      // One debug line per request: shape of the call (history depth, budget,
+      // tools) plus who is calling. This is the surface that shows "the writer
+      // agent read five setting files and then the chat call timed out".
+      const reqStartedAt = Date.now();
+      const reqMeta = {
+        model,
+        stream,
+        msgCount: Array.isArray(body.messages) ? body.messages.length : 0,
+        chars: messagesChars(body.messages),
+        maxTokens: opts.maxTokens ?? null,
+        tools: Array.isArray(body.tools) ? body.tools.length : 0,
+      };
+      debugPush(state, { ev: 'request', ...reqMeta, timeoutBudgetMs: state.timeoutMs, retryPerModel: state.maxRetry });
 
       const controller = new AbortController();
       const onClose = () => controller.abort(new Error('client closed'));
@@ -1409,7 +1579,7 @@ function makeHandler(ctx, state) {
             }
           };
           if (route) {
-            await streamRoute(ctx, route, opts, controller.signal, state, emit);
+            await streamRoute(ctx, route, opts, controller.signal, state, emit, reqMeta);
           } else {
             // Single-model calls have no chain to fall back on; retry once when
             // the upstream adapter fails before anything was emitted (seen with
@@ -1429,13 +1599,14 @@ function makeHandler(ctx, state) {
           send({}, sawTool ? 'tool_calls' : 'stop');
           res.write('data: [DONE]\n\n');
           res.end();
+          debugPush(state, { ev: 'request-ok', buffered: false, model, durationMs: Date.now() - reqStartedAt });
           return;
         }
 
         let result;
         let usedModel = model;
         if (route) {
-          result = await callRoute(ctx, route, opts, controller.signal, state);
+          result = await callRoute(ctx, route, opts, controller.signal, state, reqMeta);
           const hit = result.model || {};
           usedModel = `${hit.provider || 'unknown'}/${hit.model || '?'}`;
         } else {
@@ -1451,6 +1622,7 @@ function makeHandler(ctx, state) {
           usedModel = `${provider}/${modelId}`;
         }
         const calls = result.toolCalls ?? [];
+        debugPush(state, { ev: 'request-ok', buffered: true, model: usedModel, outChars: result.text.length, toolCalls: calls.length, durationMs: Date.now() - reqStartedAt });
         json(res, 200, {
           id: newCompletionId(),
           object: 'chat.completion',
@@ -1483,6 +1655,7 @@ function makeHandler(ctx, state) {
         });
         return;
       } catch (error) {
+        debugPush(state, { ev: 'request-fail', model, buffered: typeof body?.stream === 'boolean' ? body.stream !== false : true, error: String(error?.message ?? error).slice(0, 400), durationMs: Date.now() - reqStartedAt });
         try {
           fs.appendFileSync(
             path.join(os.tmpdir(), 'dsh-gateway-requests.log'),
@@ -1749,6 +1922,8 @@ export function apply(ctx, config) {
     modelVisibility,
     gatewayKeys: normalizeGatewayKeys(cfg.gatewayKeys),
     navEnabled: cfg.navEnabled === true,
+    debugLog: cfg.debugLog === true,
+    debugBuffer: [],
     failures: new Map(),
     routeCursor: new Map(),
     version: readInstalledVersion(),
@@ -1782,6 +1957,9 @@ export function apply(ctx, config) {
     }
     if (typeof saved.navEnabled === 'boolean') {
       state.navEnabled = saved.navEnabled;
+    }
+    if (typeof saved.debugLog === 'boolean') {
+      state.debugLog = saved.debugLog;
     }
     if (Array.isArray(saved.gatewayKeys)) {
       state.gatewayKeys = normalizeGatewayKeys(saved.gatewayKeys);
