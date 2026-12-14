@@ -1732,6 +1732,11 @@ async function listProviderCatalog(ctx) {
     } catch {
       models = [];
     }
+    // Providers whose adapter registers unconditionally but has no account
+    // (or whose credentials were deleted) still show up here with zero models
+    // and cannot serve a call. Skip them so the card never lists a provider
+    // the user cannot route to.
+    if (models.length === 0) continue;
     out.push({ id, name: p.name ?? p.displayName ?? id, models });
   }
   return out;

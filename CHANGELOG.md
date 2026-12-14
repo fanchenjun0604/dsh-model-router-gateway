@@ -3,6 +3,19 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.2.1 — 2026-12-14
+
+### Fixed
+
+- **The card no longer lists providers that cannot serve a call.** Channel
+  adapters such as the free-model bundle register their provider ids
+  unconditionally at plugin load, whether or not an account is signed in — so
+  a deleted or never-authorized channel kept appearing in the route form with
+  `0` models, and picking one always failed. `listProviderCatalog` now drops
+  providers whose catalog comes back empty, so the picker shows only the
+  channels that can actually answer. `/v1/models` was already filtered by the
+  exposure list and is unchanged.
+
 ## 1.2.0 — 2026-12-03
 
 ### Added
